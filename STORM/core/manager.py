@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -7,6 +8,8 @@ from openhands.sdk.context import AgentContext
 from openhands.tools.preset.default import get_default_tools
 
 from config import SubAgent
+from core.delegation import build_file_proportional_delegation, validate_manager_delegation
+from core.experiment_runtime import agent_budget_settings, runtime_settings
 from core.utils import (
     PanelVisualizer,
     build_delegation_plan,
@@ -18,6 +21,7 @@ from core.utils import (
     load_prompts,
     serialize_event,
 )
+from optimization_subset import load_controlled_function_scope, load_optimization_subset
 
 
 class Manager:
@@ -36,12 +40,66 @@ class Manager:
         self.config = config
         self.output_logger = output_logger
         self.prompts = prompts or load_prompts()
+        self.worker_prompt_variant = os.environ.get("STORM_WORKER_PROMPT_VARIANT", "baseline")
+        if self.worker_prompt_variant not in ("baseline", "compact", "generated"):
+            raise ValueError("STORM_WORKER_PROMPT_VARIANT must be baseline, compact, or generated")
+        self.cachetools_scope = os.environ.get("STORM_CACHE_TOOLS_SCOPE", "full")
+        self.optimization_subset_spec = load_optimization_subset(getattr(task.config, "repo_name", None))
+        self.controlled_function_scope = load_controlled_function_scope(
+            getattr(task.config, "repo_name", None))
+        if self.optimization_subset_spec is not None and self.controlled_function_scope is not None:
+            raise ValueError("optimization subset and full function scope cannot be combined")
+        default_mode = ("file_proportional" if hasattr(task.config, "repo_name")
+                        and (self.optimization_subset_spec is not None
+                             or self.controlled_function_scope is not None)
+                        else "manager")
+        self.delegation_mode = os.environ.get("STORM_DELEGATION_MODE", default_mode)
+        if self.delegation_mode not in ("manager", "file_proportional"):
+            raise ValueError("STORM_DELEGATION_MODE must be manager or file_proportional")
+        if self.delegation_mode == "file_proportional":
+            scope = self.optimization_subset_spec or self.controlled_function_scope
+            if not hasattr(task.config, "repo_name") or scope is None:
+                raise ValueError("file_proportional requires a Commit0 optimization subset or "
+                                 "STORM_COMMIT0_FUNCTION_SCOPE_FILE")
+            # Validate resource feasibility before starting any model work.
+            build_file_proportional_delegation(scope["functions_by_file"], config.max_subagents)
+        if self.cachetools_scope != "full":
+            raise ValueError("Use STORM_OPTIMIZATION_SUBSET_FILE for a model-selected subset; "
+                             "task-specific STORM_CACHE_TOOLS_SCOPE is no longer supported")
 
         self.agent = None
         self.conversation = None
         self.analysis_result = None
         self.delegation_plan = None
         self.recommended_agents = None
+        forced_workers = os.environ.get("STORM_FORCE_FIRST_ROUND_WORKERS")
+        self.forced_first_round_workers = None
+        if forced_workers is not None:
+            try:
+                forced_count = int(forced_workers)
+            except ValueError as exc:
+                raise ValueError("STORM_FORCE_FIRST_ROUND_WORKERS must be an integer") from exc
+            if not hasattr(task.config, "repo_name"):
+                raise ValueError("STORM_FORCE_FIRST_ROUND_WORKERS is only supported for Commit0")
+            if forced_count < 1 or forced_count != config.max_subagents:
+                raise ValueError(
+                    "STORM_FORCE_FIRST_ROUND_WORKERS must equal the requested max_subagents"
+                )
+            self.forced_first_round_workers = forced_count
+        if hasattr(task.config, "repo_name") and self.forced_first_round_workers is None:
+            # Commit0 experiment size is exact. The manager chooses the task
+            # decomposition and ownership subject to this resource constraint.
+            self.forced_first_round_workers = config.max_subagents
+        if self.optimization_subset_spec is not None and self.forced_first_round_workers is None:
+            raise ValueError("STORM_OPTIMIZATION_SUBSET_FILE requires STORM_FORCE_FIRST_ROUND_WORKERS")
+        if self.controlled_function_scope is not None and self.forced_first_round_workers is None:
+            raise ValueError("STORM_COMMIT0_FUNCTION_SCOPE_FILE requires STORM_FORCE_FIRST_ROUND_WORKERS")
+        full_scope_mode = os.environ.get("STORM_COMMIT0_FULL_SCOPE_SINGLE_WORKER", "0")
+        if full_scope_mode not in ("0", "1"):
+            raise ValueError("STORM_COMMIT0_FULL_SCOPE_SINGLE_WORKER must be 0 or 1")
+        if full_scope_mode == "1":
+            raise ValueError("Use max_subagents=1 for a manager-planned full task; "
+                             "task-specific single-worker allocation is no longer supported")
         self.repo_dir = task.get_work_dir()
 
         self.analysis_start_time = None
@@ -90,7 +148,11 @@ class Manager:
         if not self.conversation or not self.output_logger:
             return
 
-        events = list(self.conversation.state.events)
+        remote_events = self.conversation.state.events
+        reconcile = getattr(remote_events, "reconcile", None)
+        if callable(reconcile):
+            reconcile()
+        events = list(remote_events)
         if event_start_idx >= len(events):
             return
 
@@ -123,10 +185,16 @@ class Manager:
 
     def setup(self, mode="multi_agent"):
         self.log(f"Setting up agent in {mode} mode...")
+        self.llm = self.llm.model_copy(update={
+            "extra_headers": {
+                **(getattr(self.llm, "extra_headers", None) or {}),
+                "X-Storm-Agent-ID": "manager", "X-Storm-Purpose": "agent"},
+        })
         tools = get_default_tools(enable_browser=False)
         for t in tools:
             if t.name == "file_editor":
                 t.params["agent_id"] = "manager"
+                t.params["conflict_mode"] = runtime_settings()["conflict_mode"]
 
         format_args = self.task.get_prompt_format_args(self.config)
 
@@ -137,17 +205,33 @@ class Manager:
             )
         else:
             instruction = self.prompts.get("user_instruction", "").format(**format_args)
-            condenser_llm = self.llm.model_copy(update={"usage_id": "condenser"})
+            raw_token_limit = os.environ.get("STORM_MANAGER_CONDENSER_MAX_TOKENS", "")
+            condenser_tokens = int(raw_token_limit) if raw_token_limit else None
+            if condenser_tokens is not None and condenser_tokens < 4096:
+                raise ValueError("STORM_MANAGER_CONDENSER_MAX_TOKENS must be at least 4096")
+            summary_limit = os.getenv("STORM_MANAGER_CONDENSER_MAX_OUTPUT_TOKENS", "")
+            summary_update = {"usage_id": "condenser", "extra_headers": {
+                **(self.llm.extra_headers or {}), "X-Storm-Purpose": "condenser"}}
+            if summary_limit:
+                if int(summary_limit) <= 0:
+                    raise ValueError("STORM_MANAGER_CONDENSER_MAX_OUTPUT_TOKENS must be positive")
+                summary_update["max_output_tokens"] = int(summary_limit)
+            condenser_llm = self.llm.model_copy(update=summary_update)
             condenser = LLMSummarizingCondenser(
                 llm=condenser_llm,
-                max_size=200,
+                max_size=200 if condenser_tokens is None else 1_000_000,
+                max_tokens=condenser_tokens,
                 keep_first=4,
+                target_context_ratio=float(
+                    os.getenv("STORM_MANAGER_CONDENSER_TARGET_RATIO") or "0.5"
+                ),
             )
             self.agent = Agent(
                 llm=self.llm,
                 tools=tools,
                 agent_context=AgentContext(system_message_suffix=instruction),
                 condenser=condenser,
+                **agent_budget_settings(),
             )
 
         self.conversation = Conversation(
@@ -155,6 +239,7 @@ class Manager:
             workspace=self.workspace,
             max_iteration_per_run=self.config.manager_max_iterations,
             visualizer=PanelVisualizer(),
+            autotitle=runtime_settings()["autotitle"],
         )
         self.log("Agent ready")
 
@@ -223,6 +308,17 @@ class Manager:
         }
 
     def scan_and_analyze(self):
+        if self.delegation_mode == "file_proportional":
+            self.analysis_start_time = self.analysis_end_time = datetime.now()
+            self.recommended_agents = self.forced_first_round_workers
+            self.log("Using frozen function inventory; model scan is skipped for file_proportional allocation.")
+            self.output_logger.log_event(
+                event_type="analysis_phase_complete", source="manager",
+                start_time=self.analysis_start_time, end_time=self.analysis_end_time,
+                content={"planner": self.delegation_mode, "skipped": True,
+                         "actual_iterations": 0, "cost": 0, "tokens": 0, "duration": 0},
+            )
+            return self.analysis_result
         self.log("=" * 60)
         self.log("Scan and Analysis")
         self.log("=" * 60)
@@ -243,6 +339,12 @@ class Manager:
             prompt = prompt.format(max_agents=self.config.max_subagents)
         except (KeyError, IndexError):
             pass
+        if self.forced_first_round_workers is not None:
+            prompt += (
+                f"\nThis run requires exactly {self.forced_first_round_workers} engineers. "
+                "Use that count in scan_sizing; inspect dependencies and choose a "
+                "meaningful decomposition for every engineer. You choose the assignments."
+            )
         self.conversation.send_message(prompt)
 
         try:
@@ -283,6 +385,13 @@ class Manager:
             else:
                 self.log(f"Scan sizing: recommended_agents={rec} invalid or out of range, using max_subagents={self.config.max_subagents}")
 
+        if self.forced_first_round_workers is not None:
+            self.recommended_agents = self.forced_first_round_workers
+            self.log(
+                f"Manager must assign {self.forced_first_round_workers} "
+                "first-round engineers with disjoint function assignments"
+            )
+
         self.output_logger.log_event(
             event_type="analysis_phase_complete",
             source="manager",
@@ -300,106 +409,138 @@ class Manager:
         return self.analysis_result
 
     def delegate_tasks(self):
-        self.log("Starting task delegation...")
+        self.log(f"Starting task delegation (mode={self.delegation_mode})...")
         self.delegation_start_time = datetime.now()
-
         metrics_before = extract_conversation_metrics(self.conversation)
-        cost_before = metrics_before["cost"]
-        tokens_before = metrics_before["total_tokens"]
         event_start_idx = len(list(self.conversation.state.events))
-
-        has_valid_delegation = self.task.check_existing_delegation(
-            self.conversation.state.events, extract_json_from_events
+        fixed_workers = self.forced_first_round_workers
+        scope_spec = self.optimization_subset_spec or self.controlled_function_scope
+        functions_by_file = scope_spec["functions_by_file"] if scope_spec else None
+        prompt = build_delegation_prompt(
+            self.prompts, self.config.max_subagents,
+            recommended_agents=fixed_workers or self.recommended_agents,
+            max_rounds=self.config.max_rounds_chat,
+            allow_shared_files=fixed_workers is not None,
+            forced_workers=fixed_workers,
         )
-
-        if has_valid_delegation:
-            self.log("Valid delegation JSON found from scan_analysis, skipping re-prompt.")
-        else:
-            effective_agents = self.recommended_agents or self.config.max_subagents
-            prompt = build_delegation_prompt(
-                self.prompts,
-                self.config.max_subagents,
-                recommended_agents=effective_agents,
-                max_rounds=self.config.max_rounds_chat,
+        if functions_by_file is not None:
+            prompt += (
+                "\nCoverage checklist (not worker assignments):\n"
+                + json.dumps(functions_by_file, ensure_ascii=False)
+                + "\nChoose the grouping, worker ownership, instructions and dependency order "
+                "yourself. Assign every listed function exactly once across the plan. "
             )
-            self.log("Creating delegation plan...")
-            self.conversation.send_message(prompt)
-            try:
-                self.conversation.run()
-            except Exception as e:
-                self.log(f"Agent run ended with: {e}")
-
-        self.delegation_end_time = datetime.now()
-
-        metrics_after = extract_conversation_metrics(self.conversation)
-        self.delegation_cost = metrics_after["cost"] - cost_before
-        self.delegation_tokens = metrics_after["total_tokens"] - tokens_before
-
-        duration = (self.delegation_end_time - self.delegation_start_time).total_seconds()
-        self.log(f"Task delegation complete in {duration:.1f}s "
-                 f"(cost=${self.delegation_cost:.4f}, "
-                 f"tokens={self.delegation_tokens})")
-
-        self.save_events("task_delegation", event_start_idx=event_start_idx)
-
-        # Extract and save delegation JSON
+            if self.optimization_subset_spec is not None:
+                prompt += "This subset is the complete scope; do not add other functions. "
+            else:
+                prompt += "You may include additional helper stubs discovered during your scan. "
+        if fixed_workers is not None:
+            prompt += (
+                f"\nEach engineer can receive at most {self.config.max_rounds_chat} "
+                "assignment rounds. Multiple file tasks for the same engineer in "
+                "first_round are executed together in one round. "
+                "When only one round is available, cover the entire task in first_round "
+                "and leave remaining_tasks empty. Never defer work to an unavailable round. "
+                "The harness validates your plan and will not split or reassign tasks for you."
+            )
+        validation = {
+            "planner": self.delegation_mode, "requested_workers": fixed_workers,
+            "max_rounds": self.config.max_rounds_chat,
+            "coverage_source": "optimization_subset" if self.optimization_subset_spec else
+                               "source_inventory" if functions_by_file else "manager_scan",
+            "attempts": [], "status": "planning",
+        }
+        validation_path = Path(self.config.output_dir) / "delegation_validation.json"
+        validation_path.parent.mkdir(parents=True, exist_ok=True)
         delegation_json = extract_json_from_events(
-            self.conversation.state.events, key_to_find="delegation_plan"
-        )
-
-        # Reprompt up to 2 times if delegation JSON was truncated or unparseable
-        max_reprompts = 2
-        for attempt in range(max_reprompts):
-            if delegation_json:
-                break
-            self.log(f"WARNING: No delegation JSON found, reprompting (attempt {attempt + 1}/{max_reprompts})...")
-            reprompt = (
-                "Your previous delegation JSON was incomplete or could not be parsed. "
-                "Please output the delegation plan again as valid JSON inside a ```json block. "
-                "Make sure the JSON is complete with all closing braces and brackets."
-            )
-            self.conversation.send_message(reprompt)
-            try:
-                self.conversation.run()
-            except Exception as e:
-                self.log(f"Reprompt run ended with: {e}")
-            delegation_json = extract_json_from_events(
-                self.conversation.state.events, key_to_find="delegation_plan"
-            )
-
-        if not delegation_json:
-            self.log("WARNING: No delegation JSON after reprompts, using fallback...")
-            delegation_json = fallback_delegation(
-                self.analysis_result,
-                self.config.max_subagents,
-            ) or {"delegation_plan": {}}
+            self.conversation.state.events, key_to_find="delegation_plan")
+        try:
+            if self.delegation_mode == "file_proportional":
+                delegation_json = build_file_proportional_delegation(functions_by_file, fixed_workers)
+            for attempt in range(3):
+                run_error = None
+                # Repairs must supply a new response, never stale earlier JSON.
+                if attempt or delegation_json is None:
+                    repair = ("" if attempt == 0 else
+                              "Your previous plan failed validation: "
+                              + validation["attempts"][-1]["error"]
+                              + "\nRevise your own plan and return the complete delegation_plan JSON.\n")
+                    self.conversation.send_message(repair + prompt)
+                    start = len(list(self.conversation.state.events))
+                    try:
+                        self.conversation.run()
+                    except Exception as exc:
+                        run_error = f"{type(exc).__name__}: {exc}"
+                        self.log(f"Delegation attempt {attempt + 1} ended with: {exc}")
+                    delegation_json = extract_json_from_events(
+                        list(self.conversation.state.events)[start:], key_to_find="delegation_plan")
+                try:
+                    if not delegation_json:
+                        raise ValueError("No complete delegation_plan JSON in the latest response from the assistant")
+                    if fixed_workers is not None:
+                        delegation_json = validate_manager_delegation(
+                            delegation_json, num_workers=fixed_workers,
+                            functions_by_file=functions_by_file,
+                            max_rounds=self.config.max_rounds_chat,
+                            allow_additional_functions=self.optimization_subset_spec is None,
+                        )
+                    validation["attempts"].append({"attempt": attempt + 1, "status": "valid",
+                                                   "plan": delegation_json,
+                                                   "run_error": run_error})
+                    validation["status"] = "validated"
+                    validation_path.write_text(json.dumps(validation, indent=2) + "\n")
+                    break
+                except ValueError as exc:
+                    validation["attempts"].append({"attempt": attempt + 1, "status": "invalid",
+                                                   "error": str(exc), "plan": delegation_json,
+                                                   "run_error": run_error})
+                    validation_path.write_text(json.dumps(validation, indent=2) + "\n")
+                    self.log(f"Delegation validation failed: {exc}")
+                    if attempt == 2:
+                        if fixed_workers is not None:
+                            validation["status"] = "failed"
+                            raise RuntimeError(
+                                f"Manager failed to produce a valid {fixed_workers}-worker plan "
+                                f"after 3 attempts: {exc}; see {validation_path}"
+                            ) from exc
+                        # Preserve the existing non-Commit0 fallback behavior.
+                        delegation_json = (fallback_delegation(
+                            self.analysis_result, self.config.max_subagents)
+                            or {"delegation_plan": {}})
+                        validation["status"] = "fallback"
+        finally:
+            self.delegation_end_time = datetime.now()
+            metrics_after = extract_conversation_metrics(self.conversation)
+            self.delegation_cost = metrics_after["cost"] - metrics_before["cost"]
+            self.delegation_tokens = metrics_after["total_tokens"] - metrics_before["total_tokens"]
+            duration = (self.delegation_end_time - self.delegation_start_time).total_seconds()
+            validation.update(duration_seconds=duration, tokens=self.delegation_tokens,
+                              cost=self.delegation_cost)
+            validation_path.parent.mkdir(parents=True, exist_ok=True)
+            validation_path.write_text(json.dumps(validation, indent=2) + "\n")
+            self.save_events("task_delegation", event_start_idx=event_start_idx)
 
         self.delegation_plan = build_delegation_plan(delegation_json)
         output_path = Path(self.config.output_dir) / "delegations.json"
-        with open(output_path, "w") as f:
-            json.dump(delegation_json, f, indent=2)
-        self.log(f"Delegation plan saved to: {output_path}")
-
+        output_path.write_text(json.dumps(delegation_json, indent=2) + "\n")
+        self.log(f"Delegation ({self.delegation_mode}) saved to: {output_path}")
         actual_iterations = count_llm_iterations(
-            list(self.conversation.state.events)[event_start_idx:]
-        )
+            list(self.conversation.state.events)[event_start_idx:])
         self.output_logger.log_event(
-            event_type="delegation_complete",
-            source="manager",
-            start_time=self.delegation_start_time,
-            end_time=self.delegation_end_time,
+            event_type="delegation_complete", source="manager",
+            start_time=self.delegation_start_time, end_time=self.delegation_end_time,
             content={
-                "num_agents": self.delegation_plan.num_agents if self.delegation_plan else 0,
-                "first_round": len(self.delegation_plan.first_round_tasks) if self.delegation_plan else 0,
-                "remaining": len(self.delegation_plan.remaining_tasks) if self.delegation_plan else 0,
-                "reasoning": self.delegation_plan.reasoning if self.delegation_plan else "",
+                "num_agents": self.delegation_plan.num_agents,
+                "first_round": len(self.delegation_plan.first_round_tasks),
+                "remaining": len(self.delegation_plan.remaining_tasks),
+                "reasoning": self.delegation_plan.reasoning,
+                "planner": self.delegation_mode, "validation_status": validation["status"],
                 "max_iterations": self.config.manager_max_iterations,
-                "actual_iterations": actual_iterations,
-                "cost": self.delegation_cost,
-                "tokens": self.delegation_tokens,
-                "duration": duration,
+                "actual_iterations": actual_iterations, "cost": self.delegation_cost,
+                "tokens": self.delegation_tokens, "duration": duration,
             },
         )
+        return self.delegation_plan
 
     def onboard_subagents(self):
         if not self.delegation_plan:
@@ -418,7 +559,7 @@ class Manager:
 
         # Hard-cap engineers to recommended_agents (clamped by max_subagents)
         effective_cap = min(
-            self.recommended_agents or self.config.max_subagents,
+            self.forced_first_round_workers or self.recommended_agents or self.config.max_subagents,
             self.config.max_subagents,
         )
 
@@ -428,6 +569,16 @@ class Manager:
             if task.engineer_id not in tasks_by_engineer:
                 tasks_by_engineer[task.engineer_id] = []
             tasks_by_engineer[task.engineer_id].append(task)
+
+        if self.forced_first_round_workers is not None:
+            expected_ids = {
+                f"engineer_{index + 1}" for index in range(self.forced_first_round_workers)
+            }
+            if set(tasks_by_engineer) != expected_ids:
+                raise RuntimeError(
+                    f"Forced delegation expected {sorted(expected_ids)}, got "
+                    f"{sorted(tasks_by_engineer)}"
+                )
 
         # If delegation plan uses more engineers than effective_cap, redistribute
         if len(tasks_by_engineer) > effective_cap:
@@ -539,31 +690,40 @@ class Manager:
         has_uncommitted = False
         has_new_commits = False
 
-        diff_cmd = f"cd {self.repo_dir} && git diff --stat"
-        diff_result = self.workspace.execute_command(diff_cmd, timeout=30)
-        has_uncommitted = diff_result.exit_code == 0 and diff_result.stdout.strip()
-
-        if not has_uncommitted:
-            untracked_cmd = f"cd {self.repo_dir} && git ls-files --others --exclude-standard"
-            untracked_result = self.workspace.execute_command(untracked_cmd, timeout=30)
-            has_uncommitted = untracked_result.exit_code == 0 and untracked_result.stdout.strip()
+        status_cmd = f"cd {self.repo_dir} && git status --porcelain"
+        status_result = self.workspace.execute_command(status_cmd, timeout=30)
+        has_uncommitted = status_result.exit_code == 0 and bool(status_result.stdout.strip())
 
         if self.last_collect_commit and current_head != self.last_collect_commit:
             has_new_commits = True
             self.log(f"  New commits since last collect: {self.last_collect_commit[:8]}..{current_head[:8]}")
 
         if not has_uncommitted and not has_new_commits:
-            error_reason = subagent_result.error or "No file changes detected in workspace"
-            review_result["review_notes"] = f"No changes to commit: {error_reason}"
-            review_result["merge_method"] = "none"
-            self.log(f"Collect: NO CHANGES - {error_reason}")
+            edit_count = (
+                getattr(subagent_result, "successful_file_edit_count", 0)
+                if subagent_result.file_path else 0
+            )
+            if edit_count:
+                review_note = (
+                    f"{engineer_id} made {edit_count} accepted file_editor edit(s), "
+                    "but no separate Git changes remain in the shared workspace; "
+                    "the edits may have been committed with another worker or overwritten"
+                )
+                review_result["merge_method"] = "shared_workspace_no_diff"
+                self.log(f"Collect: WORKER EDITED, NO SEPARATE DIFF - {review_note}")
+            else:
+                reason = subagent_result.error or "No file changes detected in workspace"
+                review_note = f"No changes to commit: {reason}"
+                review_result["merge_method"] = "none"
+                self.log(f"Collect: NO CHANGES - {reason}")
+            review_result["review_notes"] = review_note
 
             if output_logger:
                 output_logger.log_manager_review(
                     engineer_id=engineer_id,
                     task_id=task_id,
                     merged=False,
-                    review_reason=error_reason,
+                    review_reason=review_note,
                     round_num=round_num,
                     start_time=review_start_time,
                     end_time=datetime.now(),
@@ -675,23 +835,24 @@ class Manager:
 
         return review_result
 
-    def assign_task(self, completed_result, all_completed, running_agents, idle_agents=None, inactive_agents=None, finished_agents=None):
+    def assign_task(self, completed_result, all_completed, running_agents, idle_agents=None,
+                    inactive_agents=None, finished_agents=None):
         engineer_id = completed_result.engineer_id
-
-        # Determine task status based on merge result
         if completed_result.merged and completed_result.success:
             task_status = "success"
         elif completed_result.merged and not completed_result.success:
             task_status = "recovered"
+        elif (completed_result.file_path
+              and getattr(completed_result, "successful_file_edit_count", 0) > 0):
+            task_status = "contributed"
         else:
             task_status = "failed"
 
         self.log(f"{engineer_id} completed ({task_status}), checking for next task...")
 
         completed_task_summary = self.task.build_completed_task_summary(completed_result, task_status)
-        if completed_result.error and not completed_result.merged:
+        if completed_result.error:
             completed_task_summary += f"\nerror: {completed_result.error}"
-
         running_agents_summary = "\n".join(f"  - {aid}" for aid in running_agents) if running_agents else "  none"
 
         idle_agents = idle_agents or []
@@ -1000,10 +1161,12 @@ class Manager:
         engineers_summary_lines = []
         for r in subagent_results:
             if r.file_path:
-                status = "committed" if r.success else "no commit"
+                edit_count = getattr(r, "successful_file_edit_count", 0)
+                status = "committed" if r.merged else ("edited" if edit_count else "no edits recorded")
                 merged = "merged" if r.merged else "not merged"
                 engineers_summary_lines.append(
-                    f"- {r.engineer_id}: {r.task_id} ({r.file_path}) - {status}, {merged}"
+                    f"- {r.engineer_id}: {r.task_id} ({r.file_path}) - "
+                    f"{status}, {merged}, {edit_count} accepted file_editor edit(s)"
                 )
             else:
                 status = "submitted" if r.success else "no submission"
@@ -1012,6 +1175,12 @@ class Manager:
                 engineers_summary_lines.append(
                     f"- {r.engineer_id}: {r.task_id} ({r.requirements[:50]}...) - {status}, {merged}{commit_msg}"
                 )
+            engineers_summary_lines.append(
+                f"  exit={getattr(r, 'exit_reason', 'unknown')}; "
+                f"step_limit={getattr(r, 'ended_at_step_limit', False)}; "
+                f"error={r.error or 'none'}; "
+                f"final_message={getattr(r, 'final_message', '')}"
+            )
         engineers_summary = "\n".join(engineers_summary_lines) if engineers_summary_lines else "No engineers completed tasks"
 
         # Build merged files summary

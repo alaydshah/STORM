@@ -1,17 +1,94 @@
 import asyncio
+import os
 from datetime import datetime
 
-from openhands.sdk import Agent, Conversation
+from openhands.sdk import Agent, Conversation, LLMSummarizingCondenser
 from openhands.tools.preset.default import get_default_tools
 
 from config import SubAgent, SubAgentResult
+from core.experiment_runtime import agent_budget_settings, runtime_settings, stop_remote_worker
 from core.utils import (
     PanelVisualizer,
     build_subagent_prompt,
     extract_conversation_metrics,
     count_llm_iterations,
     serialize_event,
+    _assistant_response_texts,
 )
+
+
+def is_expected_work_budget_stop(error: Exception, events, budget: int) -> bool:
+    """Accept only the explicit SDK budget stop at the exact work limit."""
+    errors = [
+        event for event in events if type(event).__name__ == "ConversationErrorEvent"
+    ]
+    if (
+        type(error).__name__ != "ConversationRunError"
+        or "MaxIterationsReached" not in str(error)
+    ):
+        return False
+    if not errors or any(
+        getattr(event, "code", None) != "MaxIterationsReached" for event in errors
+    ):
+        return False
+    maintenance = sum(type(event).__name__ == "Condensation" for event in events)
+    return count_llm_iterations(events) - maintenance == budget
+
+
+def build_worker_condenser(llm):
+    """Optionally compact worker history at an SDK-estimated token threshold.
+
+    This triggers summarization; it is not a hard cap on request input tokens.
+    Unset/empty preserves the original worker behavior without a condenser.
+    """
+    raw_limit = os.environ.get("STORM_SUBAGENT_CONDENSER_MAX_TOKENS", "")
+    if not raw_limit:
+        return None
+    try:
+        token_limit = int(raw_limit)
+    except ValueError as exc:
+        raise ValueError("STORM_SUBAGENT_CONDENSER_MAX_TOKENS must be an integer") from exc
+    if token_limit < 4096:
+        raise ValueError("STORM_SUBAGENT_CONDENSER_MAX_TOKENS must be at least 4096")
+    summary_limit = os.getenv("STORM_SUBAGENT_CONDENSER_MAX_OUTPUT_TOKENS", "")
+    summary_update = {"usage_id": "condenser", "extra_headers": {
+        **(getattr(llm, "extra_headers", None) or {}), "X-Storm-Purpose": "condenser"}}
+    if summary_limit:
+        if int(summary_limit) <= 0:
+            raise ValueError("STORM_SUBAGENT_CONDENSER_MAX_OUTPUT_TOKENS must be positive")
+        summary_update["max_output_tokens"] = int(summary_limit)
+    target_ratio = float(os.getenv("STORM_SUBAGENT_CONDENSER_TARGET_RATIO") or "0.5")
+    return LLMSummarizingCondenser(
+        llm=llm.model_copy(update=summary_update),
+        max_size=1_000_000, max_tokens=token_limit, keep_first=4,
+        target_context_ratio=target_ratio,
+    )
+
+
+def successful_file_edit_paths(events):
+    """Return paths for accepted, content-changing file_editor observations."""
+    paths = []
+    for event in events:
+        if getattr(event, "tool_name", None) != "file_editor":
+            continue
+        observation = getattr(event, "observation", None)
+        if observation is None or getattr(observation, "is_error", False):
+            continue
+        path = getattr(observation, "path", None)
+        command = getattr(observation, "command", None)
+        if not isinstance(path, str) or not path:
+            continue
+        old_content = getattr(observation, "old_content", None)
+        new_content = getattr(observation, "new_content", None)
+        if command == "create":
+            changed = getattr(observation, "prev_exist", True) is False and new_content is not None
+        elif command in {"str_replace", "insert", "undo_edit"}:
+            changed = old_content is not None and new_content is not None and old_content != new_content
+        else:
+            changed = False
+        if changed:
+            paths.append(path)
+    return paths
 
 
 class SubAgentRunner:
@@ -27,7 +104,11 @@ class SubAgentRunner:
         output_dir=None,
         output_logger=None,
     ):
-        self.llm = llm
+        self.llm = llm.model_copy(update={
+            "extra_headers": {
+                **(llm.extra_headers or {}), "X-Storm-Agent-ID": subagent.engineer_id,
+                "X-Storm-Purpose": "agent"},
+        })
         self.workspace = workspace
         self.subagent = subagent
         self.prompts = prompts
@@ -42,6 +123,7 @@ class SubAgentRunner:
         self.instruction_time = None
         self.completed_rounds = 0
         self.last_result = None
+        self.stop_unconfirmed = False
         self.last_saved_event_count = 0
 
     def log(self, message):
@@ -65,17 +147,21 @@ class SubAgentRunner:
         for t in tools:
             if t.name == "file_editor":
                 t.params["agent_id"] = self.subagent.engineer_id
+                t.params["conflict_mode"] = runtime_settings()["conflict_mode"]
         self.log(f"State-managed file_editor tagged with agent_id={self.subagent.engineer_id}")
         self.agent = Agent(
             llm=self.llm,
             tools=tools,
             system_prompt_kwargs={"cli_mode": True},
+            condenser=build_worker_condenser(self.llm),
+            **agent_budget_settings(),
         )
         self.conversation = Conversation(
             agent=self.agent,
             workspace=self.workspace,
             max_iteration_per_run=self.max_iterations,
             visualizer=PanelVisualizer(),
+            autotitle=runtime_settings()["autotitle"],
         )
         self.instruction_time = datetime.now()
         self.last_saved_event_count = 0
@@ -123,6 +209,8 @@ class SubAgentRunner:
         prompt_tokens_before = 0
         completion_tokens_before = 0
         iteration_before = 0
+        edit_paths = []
+        edit_event_start = len(list(self.conversation.state.events)) if self.conversation else 0
 
         try:
             if self.subagent.current_round == 1:
@@ -143,16 +231,38 @@ class SubAgentRunner:
                     if attempt > 0:
                         if self.task_module.should_setup_on_retry:
                             self.log(f"Retry attempt {attempt + 1}/{max_retries}...")
+                            edit_paths.extend(successful_file_edit_paths(
+                                list(self.conversation.state.events)[edit_event_start:]
+                            ))
+                            stop_remote_worker(self.conversation, runtime_settings()["worker_stop_timeout"])
+                            self.conversation.close()
                             self.setup()
+                            edit_event_start = 0
                         else:
                             self.log(f"Retry attempt {attempt + 1}/{max_retries}, resuming conversation...")
 
                     if self.task_module.should_resend_on_retry or attempt == 0:
                         self.conversation.send_message(prompt)
-                    self.conversation.run()
+                    self.conversation.run(timeout=runtime_settings()["worker_wait_timeout"])
+                    reconcile = getattr(self.conversation.state.events, "reconcile", None)
+                    if callable(reconcile):
+                        reconcile()
                     break
 
                 except Exception as llm_error:
+                    reconcile = getattr(self.conversation.state.events, "reconcile", None)
+                    if callable(reconcile):
+                        reconcile()
+                    if is_expected_work_budget_stop(
+                        llm_error,
+                        list(self.conversation.state.events)[edit_event_start:],
+                        self.max_iterations,
+                    ):
+                        self.log(
+                            "Work budget reached; collecting existing edits "
+                            "without another model step"
+                        )
+                        break
                     error_str = str(llm_error)
                     retryable_errors = [
                         "invalid_encrypted_content",
@@ -188,6 +298,18 @@ class SubAgentRunner:
             result.success = False
             result.error = str(e)
             self.log(f"ERROR: {e}")
+            result.exit_reason = "conversation_error"
+            if self.conversation is not None:
+                try:
+                    result.remote_stop_status = stop_remote_worker(
+                        self.conversation, runtime_settings()["worker_stop_timeout"]
+                    )
+                except Exception as stop_error:
+                    result.remote_stop_status = "unconfirmed"
+                    result.error += f"; remote stop failed: {stop_error}"
+                    result.exit_reason = "infrastructure_error"
+                    # The orchestrator must not collect edits or review this repo.
+                    self.stop_unconfirmed = True
 
         end_time = datetime.now()
         result.end_time = end_time.isoformat()
@@ -195,6 +317,9 @@ class SubAgentRunner:
         result.duration_seconds = duration
 
         if self.conversation:
+            edit_paths.extend(successful_file_edit_paths(
+                list(self.conversation.state.events)[edit_event_start:]
+            ))
             metrics_after = extract_conversation_metrics(self.conversation)
             result.cost = metrics_after["cost"] - cost_before
             result.prompt_tokens = metrics_after["prompt_tokens"] - prompt_tokens_before
@@ -202,6 +327,19 @@ class SubAgentRunner:
             result.total_tokens = result.prompt_tokens + result.completion_tokens
             result.actual_iterations = count_llm_iterations(self.conversation.state.events) - iteration_before
             result.max_iterations = self.max_iterations
+            events_this_task = list(self.conversation.state.events)[edit_event_start:]
+            result.condensation_steps = sum(
+                type(event).__name__ == "Condensation" for event in events_this_task
+            )
+            errors = [getattr(event, "code", "") for event in events_this_task]
+            result.ended_at_step_limit = "MaxIterationsReached" in errors
+            if result.ended_at_step_limit and result.exit_reason != "infrastructure_error":
+                result.exit_reason = "step_limit"
+            elif not result.exit_reason:
+                result.exit_reason = "finished" if result.success else "no_submission"
+            messages = [text for event in events_this_task
+                        for text in _assistant_response_texts(event)]
+            result.final_message = messages[-1][-4000:] if messages else ""
 
             if self.output_logger:
                 events = list(self.conversation.state.events)
@@ -225,6 +363,20 @@ class SubAgentRunner:
                     self.output_logger.log_agent_event(engineer_id, serialized)
                 self.last_saved_event_count = len(events)
 
+        result.successful_file_edit_count = len(edit_paths)
+        result.successful_file_edit_paths = sorted(set(edit_paths))
+        if self.subagent.file_path and result.successful_file_edit_count and result.error == (
+            "No new commit was made. Agent may have run out of iterations before committing."
+        ):
+            # Commit0 workers are instructed not to commit in the shared workspace.
+            result.success = True
+            result.error = None
+            if result.exit_reason == "no_submission":
+                result.exit_reason = "finished"
+        self.log(
+            f"Successful file_editor changes: {result.successful_file_edit_count} "
+            f"across {len(result.successful_file_edit_paths)} path(s)"
+        )
         self.completed_rounds += 1
         self.last_result = result
 
@@ -236,6 +388,9 @@ class SubAgentRunner:
         self.log(f"  - Cost: ${result.cost:.4f} ({result.total_tokens} tokens)")
         self.log(f"  - Can accept more tasks: {self.can_accept_more_tasks()}")
 
+        if self.output_dir:
+            from core.run_diagnostics import save_worker_diagnostics
+            save_worker_diagnostics(self.output_dir, result, self.conversation)
         return result
 
     async def run_async(self):
@@ -371,6 +526,8 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
         print("[SubAgents] No subagents to run.")
         return []
 
+    known_runners = {runner.subagent.engineer_id: runner for runner in runners}
+
     print(f"\n[SubAgents] Running {len(runners)} subagents in parallel...")
     for runner in runners:
         print(f"- {runner.subagent.engineer_id}: max_rounds={runner.max_rounds_chat}")
@@ -392,7 +549,20 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
             result = runner.create_result()
             result.success = False
             result.error = str(e)
+            result.exit_reason = "conversation_error"
+            if runner.conversation is not None:
+                try:
+                    result.remote_stop_status = await asyncio.to_thread(
+                        stop_remote_worker, runner.conversation, runtime_settings()["worker_stop_timeout"])
+                except Exception as stop_error:
+                    runner.stop_unconfirmed = True
+                    result.remote_stop_status = "unconfirmed"
+                    result.exit_reason = "infrastructure_error"
+                    result.error += f"; remote stop failed: {stop_error}"
             result.end_time = datetime.now().isoformat()
+            if runner.output_dir:
+                from core.run_diagnostics import save_worker_diagnostics
+                save_worker_diagnostics(runner.output_dir, result, runner.conversation)
             return result
 
     tasks = {
@@ -458,7 +628,6 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
                 inactive_agents=inactive_engineer_ids,
                 finished_agents=list(finished_engineer_ids),
             )
-
             idle_runners_by_id = {r.subagent.engineer_id: r for r in idle_runners}
 
             activated_any = False
@@ -508,6 +677,7 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
                         output_logger=template_runner.output_logger,
                     )
                     new_runner.setup()
+                    known_runners[target_engineer_id] = new_runner
 
                     print(f"- Task: {new_subagent.task_id}")
                     for line in task_module.get_new_task_print_lines(new_subagent):
@@ -586,6 +756,21 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
             runner = tasks.pop(completed_task)
             engineer_id = runner.subagent.engineer_id
 
+            if getattr(runner, "stop_unconfirmed", False):
+                # Stop peers before unwinding; asyncio cancellation alone cannot
+                # stop their remote conversations or executor threads.
+                for peer in {id(p): p for p in [*runners, *tasks.values()]}.values():
+                    if peer is runner or peer.conversation is None:
+                        continue
+                    try:
+                        await asyncio.to_thread(stop_remote_worker, peer.conversation,
+                                                runtime_settings()["worker_stop_timeout"])
+                    except Exception as exc:
+                        peer.log(f"Remote stop unconfirmed during abort: {exc}")
+                raise RuntimeError(
+                    f"{engineer_id}: remote worker may still edit shared files; "
+                    "aborting collection and final review"
+                )
             try:
                 results.append(result)
 
@@ -596,6 +781,19 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
                     print(line)
 
                 if output_logger:
+                    output_logger.log_event(
+                        event_type="worker_file_edit_summary",
+                        source=engineer_id,
+                        target="manager",
+                        round_num=result.round_num,
+                        start_time=datetime.fromisoformat(result.start_time) if result.start_time else None,
+                        end_time=datetime.fromisoformat(result.end_time) if result.end_time else None,
+                        content={
+                            "task_id": result.task_id,
+                            "successful_file_edit_count": result.successful_file_edit_count,
+                            "successful_file_edit_paths": result.successful_file_edit_paths,
+                        },
+                    )
                     log_kwargs = task_module.get_log_agent_response_kwargs(result)
                     output_logger.log_agent_response(**log_kwargs)
 
@@ -604,22 +802,16 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
                     result.merged = collect_result.get("merged", False)
                     result.merge_method = collect_result.get("merge_method", "")
 
-                    # Auto-reassign if engineer produced no changes (merged=False)
+                    # Match the original per-worker continuation: a worker
+                    # with no collected changes retries immediately, even
+                    # while other workers are still running.
                     if not result.merged and runner.can_accept_more_tasks():
                         print(f"\n[SubAgents] {engineer_id} produced no changes - auto-reassigning same task")
-
                         runner.result = None
                         runner.subagent.current_round = runner.completed_rounds + 1
-
                         reassign_args = task_module.get_auto_reassign_instruction_args(runner.subagent)
                         reassign_template = runner.prompts.get("auto_reassign", "")
                         runner.subagent.instruction = reassign_template.format(**reassign_args)
-
-                        print(f"- Task: {runner.subagent.task_id}")
-                        for line in task_module.get_new_task_print_lines(runner.subagent):
-                            print(line)
-                        print(f"- Round: {runner.subagent.current_round}")
-
                         new_task = asyncio.create_task(run_single_runner(runner))
                         tasks[new_task] = runner
                         continue
@@ -638,28 +830,23 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
                             finished_agents=list(finished_engineer_ids),
                         )
 
-                        # Build a map of all available runners (completed + idle)
                         available_runners = {engineer_id: runner}
                         for idle_runner in idle_runners:
                             available_runners[idle_runner.subagent.engineer_id] = idle_runner
 
-                        # Process all assignments from manager
                         assigned_engineer_ids = set()
                         for new_subagent in assignment.get("assignments", []):
                             target_engineer_id = new_subagent.engineer_id
                             if target_engineer_id in available_runners:
                                 target_runner = available_runners[target_engineer_id]
                                 new_subagent.current_round = target_runner.completed_rounds + 1
-
                                 task_module.prepare_reuse_subagent(new_subagent, target_runner)
 
                                 print(f"\n[SubAgents] Assigning {target_engineer_id} with new task (round {new_subagent.current_round})")
                                 print(f"- New task: {new_subagent.task_id}")
                                 for line in task_module.get_new_task_print_lines(new_subagent):
                                     print(line)
-
                                 target_runner.update_task(new_subagent)
-
                                 new_task = asyncio.create_task(run_single_runner(target_runner))
                                 tasks[new_task] = target_runner
                                 assigned_engineer_ids.add(target_engineer_id)
@@ -667,7 +854,6 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
 
                             elif target_engineer_id in inactive_engineer_ids:
                                 print(f"\n[SubAgents] Onboarding inactive engineer {target_engineer_id}...")
-
                                 cmd_result = manager.workspace.execute_command(
                                     f"cd {manager.repo_dir} && git rev-parse HEAD", timeout=30
                                 )
@@ -679,36 +865,32 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
                                 task_module.post_onboard_subagent(new_subagent, manager.repo_dir)
                                 new_subagent.current_round = 1
 
-                                template_runner = runner
                                 new_runner = SubAgentRunner(
-                                    llm=template_runner.llm,
-                                    workspace=template_runner.workspace,
+                                    llm=runner.llm,
+                                    workspace=runner.workspace,
                                     subagent=new_subagent,
-                                    prompts=template_runner.prompts,
+                                    prompts=runner.prompts,
                                     task_module=task_module,
-                                    max_iterations=template_runner.max_iterations,
-                                    max_rounds_chat=template_runner.max_rounds_chat,
-                                    output_dir=template_runner.output_dir,
-                                    output_logger=template_runner.output_logger,
-                                            )
+                                    max_iterations=runner.max_iterations,
+                                    max_rounds_chat=runner.max_rounds_chat,
+                                    output_dir=runner.output_dir,
+                                    output_logger=runner.output_logger,
+                                )
                                 new_runner.setup()
+                                known_runners[target_engineer_id] = new_runner
 
                                 print(f"- Task: {new_subagent.task_id}")
                                 for line in task_module.get_new_task_print_lines(new_subagent):
                                     print(line)
-
                                 new_task = asyncio.create_task(run_single_runner(new_runner))
                                 tasks[new_task] = new_runner
                                 assigned_engineer_ids.add(target_engineer_id)
                                 active_engineer_ids.add(target_engineer_id)
                                 print(f"[SubAgents] {target_engineer_id} onboarded and added to task pool")
 
-                        # Move completed runner to idle if not assigned
                         if engineer_id not in assigned_engineer_ids:
                             print(f"[SubAgents] {engineer_id} moved to idle pool (waiting for dependencies)")
                             idle_runners.append(runner)
-
-                        # Update idle_runners: remove those that got assigned
                         idle_runners = [r for r in idle_runners if r.subagent.engineer_id not in assigned_engineer_ids]
                     else:
                         print(f"[SubAgents] {engineer_id} reached max rounds ({runner.max_rounds_chat})")
@@ -743,5 +925,8 @@ async def run_subagents_parallel(runners, manager=None, task_module=None, output
 
     for line in task_module.get_execution_summary_lines(results):
         print(line)
+
+    for runner in known_runners.values():
+        runner.cleanup()
 
     return results

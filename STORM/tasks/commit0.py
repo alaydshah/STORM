@@ -3,12 +3,26 @@ python -m tasks.commit0
 """
 import json
 import os
+import shlex
 import tarfile
 import tempfile
 from dataclasses import dataclass
 from typing import Optional
 
 from .base import TaskModule
+from optimization_subset import load_optimization_subset, subset_test_targets
+
+
+TASK_PYTHON_PROBE = """
+import json, sys, sysconfig, tempfile
+assert sys.prefix != sys.base_prefix, "Task Python must use a writable virtualenv; rebuild the STORM agent image"
+site = sysconfig.get_path("purelib")
+with tempfile.TemporaryFile(dir=site):
+    pass
+import pip
+print(json.dumps({"executable": sys.executable, "version": sys.version,
+                  "prefix": sys.prefix, "site_packages": site, "writable": True}))
+""".strip()
 
 
 @dataclass
@@ -30,10 +44,24 @@ class Commit0Task(TaskModule):
 
     def get_work_dir(self):
         return f"/workspace/{self.config.repo_name}_repo"
+
+    def get_test_target(self, default):
+        """Use the full suite except in an explicitly selected optimization subset."""
+        subset = load_optimization_subset(self.config.repo_name)
+        if subset is not None:
+            return " ".join(subset_test_targets(subset))
+        scope = os.environ.get("STORM_CACHE_TOOLS_SCOPE", "full")
+        if scope == "keys":
+            if self.config.repo_name != "cachetools":
+                raise ValueError("keys test scope requires cachetools")
+            return "tests/test_keys.py"
+        if scope != "full":
+            raise ValueError("STORM_CACHE_TOOLS_SCOPE must be full or keys")
+        return default
     
     def get_local_mirror_host_path(self, repo):
         short_name = repo.split("/")[-1]
-        return f"/home/ctz/CAID/local-mirrors/commit-0/{short_name}.git"
+        return os.path.join(os.environ["STORM_MIRROR_ROOT"], f"{short_name}.git")
 
     def upload_local_mirror(self, workspace, repo):
         host_mirror_path = self.get_local_mirror_host_path(repo)
@@ -73,7 +101,8 @@ class Commit0Task(TaskModule):
 
         dataset = load_from_disk(self.config.dataset_path)
         df = dataset.to_pandas()
-        repo_data = df[df["repo"].str.contains(self.config.repo_name, case=False)]
+        repo_names = df["repo"].astype(str).str.rsplit("/", n=1).str[-1]
+        repo_data = df[repo_names.str.casefold() == self.config.repo_name.casefold()]
         if repo_data.empty:
             raise ValueError(
                 f"Repository '{self.config.repo_name}' not found in dataset "
@@ -138,7 +167,11 @@ class Commit0Task(TaskModule):
 
 
         # Create a working branch (matches official OpenHands benchmark)
-        branch_cmd = f"cd {work_dir} && git checkout -b openhands"
+        branch_cmd = (
+            f"cd {work_dir} && "
+            'test "$(git rev-parse HEAD)" = a0a7e2b73f9e146b8a8f2912948b17a918e5fe83 && '
+            "git checkout -b openhands"
+        )
         result = workspace.execute_command(branch_cmd, timeout=600)
         if result.exit_code != 0:
             raise RuntimeError(f"Failed to create branch: {result.stderr}")
@@ -147,45 +180,47 @@ class Commit0Task(TaskModule):
         print("\n" + "-" * 60)
         print("Step 2: Setup Repository")
         print("-" * 60)
-        print(f"[Commit0] Installing {self.config.repo_name} in dev mode...")
-        workspace.execute_command(
-            f"python -m pip uninstall -y {self.config.repo_name} 2>&1 | tail -3",
-            timeout=60,
-        )
-        result = workspace.execute_command(
-            f"cd {work_dir} && python -m pip install -e . 2>&1", timeout=300
-        )
-        if result.exit_code != 0:
-            print(f"[Commit0] Warning: pip install -e . failed: {result.stderr}")
-
-        # Verify package import
-        verify_cmd = (
-            f"cd {work_dir} && "
-            f"python -c 'import {self.config.repo_name}; "
-            f'print("{self.config.repo_name} imported successfully")\''
-        )
-        verify_result = workspace.execute_command(verify_cmd, timeout=30)
-        if verify_result.exit_code == 0:
-            print(f"[Commit0] Package verification: {verify_result.stdout.strip()}")
-        else:
-            print("[Commit0] Warning: Package import verification failed")
-
-        # Install commit0 + pytest plugins
-        print("[Commit0] Installing commit0 and pytest plugins...")
-        uv = workspace.execute_command(
-            f"cd {work_dir} && /root/.cargo/bin/uv pip install commit0 2>&1 | tail -5",
-            timeout=300,
-        )
-        if uv.exit_code != 0:
-            workspace.execute_command(
-                f"cd {work_dir} && python -m pip install commit0 2>&1 | tail -5",
-                timeout=300,
-            )
-        workspace.execute_command(
-            f"cd {work_dir} && python -m pip install pytest-json-report pytest-cov 2>&1 | tail -5",
-            timeout=300,
-        )
+        self.setup_python_environment(workspace)
         print("[Commit0] Workspace setup complete")
+
+    def _checked_setup_command(self, workspace, command, label, timeout=300):
+        result = workspace.execute_command(command, timeout=timeout)
+        if result.exit_code != 0:
+            raise RuntimeError(
+                f"[Commit0] {label} failed (exit {result.exit_code}):\n"
+                f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+            )
+        print(f"[Commit0] {label}: {result.stdout.strip()}")
+        return result
+
+    def setup_python_environment(self, workspace):
+        """Install into the task interpreter; stop before agents on any failure."""
+        self._checked_setup_command(
+            workspace, "python -c " + shlex.quote(TASK_PYTHON_PROBE),
+            "Task Python preflight", timeout=30,
+        )
+        prefix = f"cd {shlex.quote(self.get_work_dir())} && "
+        # Install tooling first so its dependencies cannot replace the task's
+        # editable checkout. Keep the base image's benchmark dependencies.
+        self._checked_setup_command(
+            workspace,
+            prefix + "python -m pip install commit0 pytest-json-report pytest-cov",
+            "Test tooling installation",
+        )
+        self._checked_setup_command(
+            workspace, prefix + "python -m pip install -e .",
+            "Editable task installation",
+        )
+        # Repository names need not match import names, and task stubs may not
+        # import yet. Verify the test runner independently of task correctness.
+        self._checked_setup_command(
+            workspace,
+            prefix + "python -c " + shlex.quote(
+                "import pytest, pytest_jsonreport, pytest_cov; "
+                "print('pytest and report plugins available')"
+            ),
+            "Test tooling import", timeout=30,
+        )
 
     def evaluate(self, workspace):
         if self.task_data is None:
@@ -212,6 +247,7 @@ class Commit0Task(TaskModule):
         test_dir = test_info.get(
             "test_dir", self.task_data.get("test_dir", "tests/")
         )
+        test_dir = self.get_test_target(test_dir)
         if test_cmd.strip().startswith("pytest"):
             test_cmd = "python -m " + test_cmd.strip()
 
@@ -264,6 +300,7 @@ class Commit0Task(TaskModule):
         test_info = self.task_data.get("test", {}) if self.task_data else {}
         test_cmd = test_info.get("test_cmd", self.task_data.get("test_cmd", "pytest") if self.task_data else "pytest")
         test_dir = test_info.get("test_dir", self.task_data.get("test_dir", "tests/") if self.task_data else "tests/")
+        test_dir = self.get_test_target(test_dir)
         if test_cmd.strip().startswith("pytest"):
             test_cmd = "python -m " + test_cmd.strip()
         return {
@@ -299,6 +336,7 @@ class Commit0Task(TaskModule):
             task_id=primary_task.task_id,
             file_path=combined_file_path,
             functions_to_implement=all_functions,
+            submission_path=self.get_work_dir(),
             instruction=combined_instruction,
             estimated_complexity=primary_task.estimated_complexity,
         )
@@ -329,8 +367,15 @@ class Commit0Task(TaskModule):
             f"task_id: {result.task_id}\n"
             f"file: {result.file_path}\n"
             f"status: {task_status}\n"
+            f"worker_success_output_signal: {result.success}\n"
+            f"correctness: unverified (edits or commits do not prove tests passed)\n"
+            f"exit_reason: {result.exit_reason or 'unknown'}\n"
+            f"iterations: {result.actual_iterations}/{result.max_iterations}\n"
+            f"worker_final_message: {result.final_message or 'none'}\n"
             f"merged: {result.merged}\n"
             f"merge_method: {result.merge_method or 'none'}\n"
+            f"accepted_file_edits: {result.successful_file_edit_count}\n"
+            f"edited_paths: {', '.join(result.successful_file_edit_paths) or 'none'}\n"
             f"commit: {result.commit_hash or 'none'}\n"
             f"commit_message: {result.commit_message or 'none'}"
         )
@@ -446,10 +491,14 @@ class Commit0Task(TaskModule):
 
     def populate_success_result(self, result, runner, commit_info):
         result.success = True
-        result.commit_hash = commit_info.get("hash", "")
-        result.commit_message = commit_info.get("message", "")
-        result.git_diff = runner.get_git_diff()
-        result.files_modified = runner.get_modified_files()
+        # In the shared workspace, Git diffs include other workers' edits and
+        # cannot be attributed to this worker. Its own accepted edit paths are
+        # recorded from file_editor observations by SubAgentRunner.
+        if runner.subagent.worktree_path:
+            result.commit_hash = commit_info.get("hash", "")
+            result.commit_message = commit_info.get("message", "")
+            result.git_diff = runner.get_git_diff()
+            result.files_modified = runner.get_modified_files()
 
     def get_event_serialization_extras(self, subagent):
         return {"file_path": subagent.file_path}

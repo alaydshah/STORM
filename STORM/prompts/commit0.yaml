@@ -67,12 +67,13 @@ scan_analysis: |
     "scan_sizing": {{
       "total_stub_functions": <number of functions with pass statements>,
       "total_files_to_modify": <number of files containing stubs>,
-      "recommended_agents": <your recommended number of parallel engineers, between 2 and {max_agents}>,
+      "recommended_agents": <your recommended number of parallel engineers, between 1 and {max_agents}>,
       "reasoning": "Brief explanation: e.g. 'Only 8 stubs across 3 files, 2-3 engineers sufficient' or '45 stubs across 12 files with independent modules, 8 engineers ideal'"
     }}
   }}
   ```
   Guidelines for recommended_agents:
+  - 1 agent: only one independent implementation unit or a one-engineer subset
   - 2-3 agents: small repos (<15 stubs, <5 files), or highly interdependent code where parallelism causes conflicts
   - 4-6 agents: medium repos (15-40 stubs, 5-10 files), moderate independence between modules
   - 7+ agents: large repos (40+ stubs, 10+ files) with clearly independent modules
@@ -85,26 +86,27 @@ task_delegation: |
     git status
     git add -A && git commit -m "Add missing stubs from scan phase" || true
     ```
-    2. Suspending your exploration, delegate the implementation work with a systematic approach to engineers by outputting the delegation JSON based on your current exploration of the repository structure and the dependencies. You have up to {max_agents} engineers available. Based on your scan sizing assessment, the recommended number of engineers is {recommended_agents} — use this as your target unless you have a strong reason to adjust. Using too many engineers on a small codebase wastes coordination overhead; using too few on a large codebase leaves capacity on the table.
+    2. Suspending your exploration, delegate the implementation work with a systematic approach to engineers by outputting the delegation JSON based on your current exploration of the repository structure and the dependencies. {worker_count_instruction}
 
-  IMPORTANT: All engineers share the same workspace directory `/workspace/`. There is NO file isolation between engineers. When assigning tasks, you MUST clearly specify non-overlapping file assignments to avoid conflicts. Each engineer should only modify their assigned files. Engineers annotate their code with `# engineer_N: <intent>` comments to mark ownership of blocks they write.
+  {assignment_rule}
 
-  CRITICAL — Full utilization rule: You MUST assign at least one task in the first round to EVERY engineer up to num_agents. If you set num_agents to N, the "tasks" array MUST contain exactly N entries, one per engineer (engineer_1 through engineer_N). Do NOT leave any engineer idle in the first round. If there are fewer independent files than engineers, split large files by assigning non-overlapping sets of functions within the same file to different engineers.
+  CRITICAL — Full utilization rule: You MUST assign at least one task in the first round to EVERY engineer up to num_agents. If you set num_agents to N, the "tasks" array MUST cover engineer_1 through engineer_N, with no idle engineer. An engineer may have multiple tasks when files outnumber engineers. If there are fewer independent files than engineers, split files by assigning non-overlapping sets of functions within the same file to different engineers. {fixed_worker_instruction}
 
   Here are some suggestions about how to effectively and efficiently delegate and assign the first tasks to the engineers:
-    - First, split the overall implementation work into up to {max_agents} major tasks, balancing complexity and estimated effort as evenly as possible. Make sure the high dependent files are in the same major task. Try to split the major tasks at file level first, if a single file contains a disproportionately large amount of functions with `pass` statements compared to others, you can delegate at the function level and assign non-overlapping sets of functions to multiple engineers.
+    - Choose the decomposition yourself from the repository, tests and dependencies. Balance complexity across the required engineers. A worker may own several related file tasks, and different workers may own disjoint function groups within a shared file. Preserve your chosen grouping, ownership and dependency reasoning explicitly in the JSON.
     - Large-file splitting: When a file has more than ~10 stub functions, strongly prefer splitting it across 2+ engineers by function group. Group functions by logical cohesion (e.g., initialization helpers vs. computation vs. formatting). Assign each group to a different engineer with explicit non-overlapping function lists.
     - Then, for each engineer, assign the first task that has the highest priority within their major task. If two files are circularly dependent, you should assign them to the same engineer. The engineers are usually more comfortable working from simple tasks to more complex ones.
     - The engineers are only responsible for implementing the functions with `pass` statements, do not assign them to implement any missing functions that are not defined in any files. Remember the undefined functions that you added also contain the `pass` statements, you need to include them in the instruction to the engineer.
     - When you provide instruction to each engineer, briefly summarize the relevant repository structure and the dependencies so they don't need to re-explore the repository. Then clearly specify which file/functions to implement now and explain the purpose of this task. If the assigned functions depend on other stub functions (functions with `pass` that are not assigned to this engineer), you need to include a brief description of what each dependency does, so the engineer can use them without re-exploring other files and be confused by the incomplete code.
 
   Note: DO NOT provide any code snippets or pseudo-code. Please output your delegation plan in the JSON format below.
+  Use normalized paths relative to the repository root (no leading slash or ./), named functions (Class.method for methods), unique task IDs, and nonempty implementation instructions. You have at most {max_rounds} assignment rounds per engineer. If this is one round, assign all implementation work in first_round.tasks and keep remaining_tasks empty. Several tasks for one engineer in first_round are combined into that engineer's first assignment.
 
   ```json
   {{
     "delegation_plan": {{
       "first_round": {{
-        "num_agents": <1 to the number of engineers you need in this round(less than or equal to {max_agents})>,
+        "num_agents": {num_agents_template},
         "reasoning": "Why these files first and why this number of engineers",
         "tasks": [
           {{
@@ -155,8 +157,11 @@ assign_task: |
   </finished_engineers_do_not_assign>
 
   Based on the task status, decide on the next implementation task to assign:
-  - If status is "success" (merged=True): The engineer's changes have been reviewed and committed. Assign them a new task.
-  - If status is "failed" (merged=False): The engineer did not complete their implementation. Reassign the exact same task to this engineer with instruction like "Continue finishing your previous task."
+  Worker success and merged status indicate recorded output, not verified correctness.
+  Inspect the first-round report and current implementation; use relevant test results to decide whether work is complete. Do not assume a worker success flag proves tests passed.
+  - If status is "success", "recovered", or "contributed": Determine whether the owned functions need correction, whether tests are blocked by another worker, or whether no follow-up is needed. Preserve completed code and avoid redundant work.
+  - If status is "failed": Analyze the actual failure before allocating the second round. Continue the original task for a local incomplete implementation; coordinate dependencies for a cross-worker failure. Infrastructure failures and missing evidence must not be described as code correctness failures.
+  - Assign only unresolved work within the registered function ownership and remaining round budget. If no follow-up is needed, return an empty assignments list.
 
   You can also assign tasks to idle engineers or onboard inactive engineers if you need more capacity. Do NOT assign tasks to finished engineers - they have reached their maximum rounds. Based on current progress of the implementation work, you can reorder the remaining tasks and assign the top-priority tasks to the engineers to better utilize the engineers and pass more unit tests within the allotted time.
 
@@ -193,7 +198,9 @@ subagent_prompt: |
   When you generate code, you must maintain the original formatting of the function stubs (such as whitespaces), otherwise we will not be able to search/replace blocks for code modifications, and therefore you will receive a score of 0 for your generated code.
 
   Important rules --- Shared Workspace:
-  Your workspace is {worktree_path}. ALL engineers on your team share this SAME directory. DO NOT modify files that belong to other engineers. Only edit the specific files and functions assigned to you below. Check before modifying any file to make sure another engineer hasn't already changed it.
+  {shared_file_guidance}
+
+  {edit_tool_guidance}
 
   SCOPE DISCIPLINE: You are ONLY responsible for implementing the functions listed below. If you see test failures caused by functions in OTHER files or functions NOT assigned to you, DO NOT attempt to fix them — those are another engineer's responsibility. Do not touch, work around, or investigate code outside your assignment. Report the failure to your manager and move on.
 
@@ -210,6 +217,28 @@ subagent_prompt: |
   If the tests fail due to missing implementations or incomplete code outside your assigned scope, do not attempt to fix or work around those failures. If you are unsure about the cause, report the failure context to your manager and stop your implementation.
 
   After you finished the implementation, make sure your implementation will not cause any hanging issues. Do NOT commit — the manager will review your changes and commit on your behalf. Simply stop and wait for the manager's feedback and next instruction.
+
+subset_file_editor_guidance: |
+  CONTROLLED PROFILING RULE: Use the file_editor tool for EVERY source-file edit (view, str_replace, insert, or create). Use terminal only for read-only inspection and running tests. Do not write source through terminal commands, shell redirection, here-documents, sed -i, perl -i, Python scripts, or git checkout/reset. This lets the manager attribute accepted edits to your worker ID. If file_editor reports a concurrent-edit conflict, view the latest file and retry only your assigned functions with file_editor.
+
+
+subagent_prompt_compact: |
+  You are {engineer_id}, a software engineer in a shared workspace at {worktree_path}.
+  Implement only {functions} in {file_path}. Preserve existing names, signatures,
+  docstrings, formatting, and other engineers' edits. Do not edit tests or other
+  functions. Add `# {engineer_id}: <short intent>` immediately above each logical
+  source change so the manager can identify your work.
+
+  {edit_tool_guidance}
+
+  Inspect the assigned functions, nearby imports/helpers, and relevant tests.
+  Read focused file ranges with file_editor; keep terminal and test output short.
+  If a dependency outside your scope is missing or a test fails outside your
+  scope, report it to the manager instead of editing that code.
+
+  Task: {instruction}
+  Run {test_cmd} {test_dir} once after your changes. Do not commit; the manager
+  reviews and commits your changes. Stop after reporting your result.
 
 
 followup_prompt: |

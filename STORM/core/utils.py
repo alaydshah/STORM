@@ -1,17 +1,19 @@
+import copy
 import json
 import os
 import re
 import sys
 import subprocess
 import base64
-import platform as plat
 from pathlib import Path
 from datetime import datetime
 
 import yaml
 from pydantic import SecretStr
-from tasks import Commit0Task, Commit0Config, PaperbenchTask, PaperbenchConfig
+from tasks import Commit0Task, Commit0Config
 from config import AnalysisResult, PaperInfo, TaskNode, SubAgentTask, DelegationPlan
+from optimization_subset import load_optimization_subset
+from core.run_context import request_headers
 from rich.console import Console
 from rich.panel import Panel
 
@@ -419,54 +421,54 @@ class TeeLogger:
 
 
 def cleanup_stale_containers(verbose=True):
+    owner = os.environ.get("STORM_RESOURCE_OWNER")
+    if not owner or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", owner):
+        if verbose:
+            print("[Cleanup] No exact experiment owner; skipping stale cleanup")
+        return
     try:
         result = subprocess.run(
-            ["docker", "ps", "-a", "--filter", "name=openhands",
-             "--filter", "status=exited", "-q"],
-            capture_output=True, text=True, timeout=30
+            ["docker", "ps", "-a", "--no-trunc", "--filter", "name=openhands",
+             "--filter", f"label=storm.research.owner={owner}", "--format", "{{.ID}}"],
+            capture_output=True, text=True, timeout=30,
         )
-        exited_containers = result.stdout.strip().split('\n')
-        exited_containers = [c for c in exited_containers if c]
-
-        result = subprocess.run(
-            ["docker", "ps", "-a", "--filter", "name=openhands",
-             "--filter", "status=dead", "-q"],
-            capture_output=True, text=True, timeout=30
-        )
-        dead_containers = result.stdout.strip().split('\n')
-        dead_containers = [c for c in dead_containers if c]
-
-        result = subprocess.run(
-            ["docker", "ps", "-a", "--filter", "name=openhands",
-             "--format", "{{.ID}} {{.Status}}"],
-            capture_output=True, text=True, timeout=30
-        )
-        removal_containers = []
-        for line in result.stdout.strip().split('\n'):
-            if line and "Removal" in line:
-                removal_containers.append(line.split()[0])
-
-        all_stale = set(exited_containers + dead_containers + removal_containers)
-
-        if all_stale:
-            if verbose:
-                print(f"[Cleanup] Found {len(all_stale)} stale containers, removing...")
-            for container_id in all_stale:
-                subprocess.run(
-                    ["docker", "rm", "-f", container_id],
-                    capture_output=True, timeout=30
-                )
-            if verbose:
-                print(f"[Cleanup] Removed {len(all_stale)} stale containers")
-        elif verbose:
-            print("[Cleanup] No stale containers found")
-
-    except subprocess.TimeoutExpired:
+        if result.returncode != 0:
+            raise RuntimeError("Owned Docker inventory failed")
+        removed = 0
+        for container_id in set(result.stdout.split()):
+            if not re.fullmatch(r"[0-9a-f]{64}", container_id):
+                continue
+            inspected = subprocess.run(
+                ["docker", "inspect", container_id], capture_output=True,
+                text=True, timeout=30,
+            )
+            if inspected.returncode != 0:
+                continue
+            rows = json.loads(inspected.stdout)
+            if len(rows) != 1:
+                continue
+            row = rows[0]
+            labels = row.get("Config", {}).get("Labels") or {}
+            state = row.get("State", {})
+            if (row.get("Id") != container_id
+                    or labels.get("storm.research.owner") != owner
+                    or "openhands" not in row.get("Name", "")
+                    or state.get("Running") is not False
+                    or state.get("Status") not in {"exited", "dead", "removing"}):
+                continue
+            # Docker rejects a running container atomically if it restarted after
+            # inspect. Never force-remove a container selected as stale.
+            deleted = subprocess.run(
+                ["docker", "rm", container_id], capture_output=True,
+                text=True, timeout=30,
+            )
+            if deleted.returncode == 0:
+                removed += 1
         if verbose:
-            print("[Cleanup] Warning: Docker cleanup timed out")
-    except Exception as e:
+            print(f"[Cleanup] Removed {removed} exact owned stale containers")
+    except (subprocess.TimeoutExpired, RuntimeError, ValueError, KeyError, TypeError):
         if verbose:
-            print(f"[Cleanup] Warning: Failed to cleanup containers: {e}")
+            print("[Cleanup] Owned cleanup could not be verified; remaining objects retained")
 
 
 
@@ -480,41 +482,6 @@ def load_prompts(task="commit0", prompts_path=None):
 
     with open(prompts_path, "r") as f:
         return yaml.safe_load(f)
-
-
-def get_paper_info(config):
-    """Load paper information from the paperbench data directory."""
-    papers_dir = Path(config.paperbench_dir) / "papers" / config.paper_id
-
-    if not papers_dir.exists():
-        raise ValueError(f"Paper directory not found: {papers_dir}")
-
-    config_path = papers_dir / "config.yaml"
-    if config_path.exists():
-        with open(config_path, "r") as f:
-            paper_config = yaml.safe_load(f)
-    else:
-        paper_config = {"id": config.paper_id, "title": config.paper_id}
-
-    paper_info = PaperInfo(
-        paper_id=paper_config.get("id", config.paper_id),
-        title=paper_config.get("title", config.paper_id),
-        paper_pdf_path=str(papers_dir / "paper.pdf"),
-        paper_md_path=str(papers_dir / "paper.md"),
-        rubric_path=str(papers_dir / "rubric.json"),
-        addendum_path=str(papers_dir / "addendum.md"),
-        blacklist_path=str(papers_dir / "blacklist.txt"),
-        assets_dir=str(papers_dir / "assets"),
-    )
-
-    return paper_info
-
-
-def load_rubric(rubric_path):
-    """Load rubric from JSON file and convert to TaskNode tree."""
-    with open(rubric_path, "r") as f:
-        rubric_data = json.load(f)
-    return TaskNode.from_dict(rubric_data)
 
 
 def sanitize_json_string(s):
@@ -569,34 +536,49 @@ def parse_json_from_response(response):
     return None
 
 
+def _assistant_response_texts(event):
+    """Read finalized assistant output, excluding prompts and tool observations.
+
+    SDK ActionEvent.thought holds the assistant's public message content before
+    a tool call; reasoning_content is a separate field and is not a plan.
+    """
+    if getattr(event, "source", None) != "agent":
+        return []
+    kind = getattr(event, "kind", type(event).__name__)
+    texts = []
+    if kind == "MessageEvent":
+        message = getattr(event, "llm_message", None)
+        if getattr(message, "role", None) != "assistant":
+            return []
+        content = getattr(message, "content", ())
+    elif kind == "ActionEvent":
+        action = getattr(event, "action", None)
+        if (getattr(event, "tool_name", None) == "finish"
+                and getattr(action, "kind", type(action).__name__) == "FinishAction"):
+            final_message = getattr(action, "message", None)
+            if isinstance(final_message, str):
+                texts.append(final_message)
+        content = getattr(event, "thought", ())
+    else:
+        # Streaming deltas, errors and condenser summaries are not responses.
+        return []
+    parts = [item if isinstance(item, str) else getattr(item, "text", None)
+             for item in (content or ())]
+    text = "".join(part for part in parts if isinstance(part, str))
+    if text:
+        texts.append(text)
+    return texts
+
+
 def extract_json_from_events(events, key_to_find=None):
-    try:
-        for event in reversed(list(events)):
-            texts = []
-
-            if hasattr(event, 'llm_message') and event.llm_message:
-                if hasattr(event.llm_message, 'content'):
-                    for item in event.llm_message.content:
-                        if hasattr(item, 'text') and item.text:
-                            texts.append(item.text)
-
-            if hasattr(event, 'thought') and event.thought:
-                for item in event.thought:
-                    if isinstance(item, str):
-                        texts.append(item)
-                    elif hasattr(item, 'text') and item.text:
-                        texts.append(item.text)
-
-            if hasattr(event, 'reasoning_content') and event.reasoning_content:
-                texts.append(event.reasoning_content)
-
-            for text in texts:
-                if '{' in text and '}' in text:
-                    parsed = parse_json_from_response(text)
-                    if parsed and (key_to_find is None or key_to_find in parsed):
-                        return parsed
-    except Exception as e:
-        print(f"[Utils] Error extracting JSON: {e}")
+    """Find JSON in assistant responses within the caller's event window only."""
+    for event in reversed(list(events)):
+        for text in _assistant_response_texts(event):
+            if '{' in text and '}' in text:
+                parsed = parse_json_from_response(text)
+                if (isinstance(parsed, dict) and parsed
+                        and (key_to_find is None or key_to_find in parsed)):
+                    return parsed
     return None
 
 
@@ -681,12 +663,59 @@ def build_delegation_plan(delegation_json):
     return plan
 
 
-def build_delegation_prompt(prompts, max_subagents, recommended_agents=None, max_rounds=2):
+
+
+def build_delegation_prompt(prompts, max_subagents, recommended_agents=None, max_rounds=2,
+                            allow_shared_files=False, forced_workers=None):
     rec = recommended_agents or max_subagents
+    if allow_shared_files:
+        assignment_rule = (
+            "IMPORTANT: Engineers share one workspace. Assign distinct functions to "
+            "different engineers. The same source file may be assigned to multiple "
+            "engineers only when their functions_to_implement lists are disjoint. "
+            "Each engineer must preserve code written by the others."
+        )
+    else:
+        assignment_rule = (
+            "IMPORTANT: All engineers share the same workspace directory `/workspace/`. "
+            "There is NO file isolation between engineers. Specify non-overlapping "
+            "file assignments to avoid conflicts. Each engineer should only modify "
+            "their assigned files. Engineers annotate their code with "
+            "`# engineer_N: <intent>` comments to mark ownership of blocks they write."
+        )
+    if forced_workers is not None:
+        if not 1 <= forced_workers <= max_subagents:
+            raise ValueError("forced_workers must be between 1 and max_subagents")
+        worker_count_instruction = (
+            f"This is a fixed-worker comparison: use exactly {forced_workers} "
+            "engineers in the first round, regardless of your scan sizing assessment."
+        )
+        fixed_worker_instruction = (
+            f"Set num_agents to exactly {forced_workers} and output exactly "
+            f"{forced_workers} distinct first-round engineer IDs, engineer_1 through "
+            f"engineer_{forced_workers}. Multiple tasks per engineer are allowed "
+            "when files outnumber engineers. The top-level JSON key MUST be "
+            "delegation_plan, not assign_task. Choose the function groups yourself; "
+            "the harness will validate but never repartition your assignments. "
+            "Use normalized repository-relative file paths and qualified names for methods."
+        )
+        num_agents_template = str(forced_workers)
+    else:
+        worker_count_instruction = (
+            f"You have up to {max_subagents} engineers available. Based on your "
+            f"scan sizing assessment, the recommended number is {rec} — use this "
+            "as your target unless you have a strong reason to adjust."
+        )
+        fixed_worker_instruction = ""
+        num_agents_template = f"<1 to {max_subagents}>"
     return prompts.get("task_delegation", "").format(
         max_agents=max_subagents,
         recommended_agents=rec,
         max_rounds=max_rounds,
+        assignment_rule=assignment_rule,
+        worker_count_instruction=worker_count_instruction,
+        fixed_worker_instruction=fixed_worker_instruction,
+        num_agents_template=num_agents_template,
     )
 
 
@@ -789,6 +818,57 @@ def build_subagent_prompt(prompts, **kwargs):
     # Join functions list into comma-separated string for commit0
     if "functions" in kwargs and isinstance(kwargs["functions"], list):
         kwargs["functions"] = ", ".join(kwargs["functions"])
+    subset_spec = load_optimization_subset() if os.environ.get("STORM_OPTIMIZATION_SUBSET_FILE") else None
+    if subset_spec is not None:
+        kwargs["test_dir"] = " ".join(subset_spec["test_targets"])
+    elif os.environ.get("STORM_CACHE_TOOLS_SCOPE") == "keys":
+        kwargs["test_dir"] = "tests/test_keys.py"
+
+    controlled_scope_mode = bool(
+        os.environ.get("STORM_FORCE_FIRST_ROUND_WORKERS")
+        or subset_spec is not None
+        or os.environ.get("STORM_COMMIT0_FULL_SCOPE_SINGLE_WORKER") == "1"
+    )
+    if prompts and "{shared_file_guidance}" in prompts.get("subagent_prompt", ""):
+        kwargs["shared_file_guidance"] = (
+            "Your workspace is {worktree_path}. ALL engineers on your team share "
+            "this SAME directory. Only edit the specific functions assigned to you "
+            "below. A file may also contain functions assigned to other engineers; "
+            "preserve their comments and implementation. Check the latest file "
+            "contents before editing."
+            if controlled_scope_mode else
+            "Your workspace is {worktree_path}. ALL engineers on your team share "
+            "this SAME directory. DO NOT modify files that belong to other engineers. "
+            "Only edit the specific files and functions assigned to you below. Check "
+            "before modifying any file to make sure another engineer hasn't already "
+            "changed it."
+        ).format(**kwargs)
+    kwargs["edit_tool_guidance"] = (
+        prompts.get("subset_file_editor_guidance", "")
+        if isinstance(prompts, dict) and controlled_scope_mode
+        else ""
+    )
+
+    variant = os.environ.get("STORM_WORKER_PROMPT_VARIANT", "baseline")
+    if variant not in {"baseline", "compact", "generated"}:
+        raise ValueError("STORM_WORKER_PROMPT_VARIANT must be baseline, compact, or generated")
+    if variant in {"compact", "generated"}:
+        template = prompts.get("subagent_prompt_compact") if prompts else None
+        if not template:
+            raise ValueError("subagent_prompt_compact not found in prompts")
+        rendered = template.format(**kwargs)
+        if variant == "generated":
+            policy_path = os.environ.get("STORM_WORKER_POLICY_FILE")
+            if not policy_path:
+                raise ValueError("STORM_WORKER_POLICY_FILE is required for generated variant")
+            policy = Path(policy_path).read_text(encoding="utf-8").strip()
+            if not 100 <= len(policy) <= 1200:
+                raise ValueError("generated worker policy must be 100-1200 characters")
+            rendered += (
+                "\nQwen-generated context-use policy (follow only where it agrees "
+                "with the task and editing rules above):\n" + policy + "\n"
+            )
+        return rendered
 
     if prompts and "subagent_prompt" in prompts:
         return prompts["subagent_prompt"].format(**kwargs)
@@ -828,6 +908,18 @@ def serialize_event(event, event_index):
                 action_data["args"] = str(action.args)
         if hasattr(action, 'thought') and action.thought:
             action_data["thought"] = str(action.thought)
+        if (os.environ.get("STORM_FORCE_FIRST_ROUND_WORKERS")
+                and type(action).__name__ == "TerminalAction"):
+            command = getattr(action, "command", None)
+            if isinstance(command, str):
+                if re.search(
+                    r"(?i)(api[_-]?key|password|secret|authorization|bearer|"
+                    r"(?:hf|access|auth)[_-]?token)", command
+                ):
+                    action_data["command"] = "[redacted: potential credential]"
+                else:
+                    action_data["command"] = command[:2000]
+                    action_data["command_truncated"] = len(command) > 2000
         serialized["action"] = action_data
 
     if hasattr(event, 'observation') and event.observation:
@@ -1100,17 +1192,28 @@ def save_all_costs(
 
 
 def build_llm_kwargs(model_name):
+    from core.experiment_runtime import runtime_settings
+    settings = runtime_settings()
+    overrides = {key: settings[key] for key in (
+        "temperature", "top_p", "top_k", "timeout", "num_retries", "custom_tokenizer", "strict_token_counting")
+        if settings[key] is not None}
     api_key = os.getenv("LLM_API_KEY")
     if not api_key:
         raise ValueError("Please set LLM_API_KEY environment variable")
     base_url = os.getenv("LLM_BASE_URL")
     if not base_url:
         raise ValueError("Please set LLM_BASE_URL environment variable")
-    return {
+    kwargs = {
         "model": model_name,
         "api_key": SecretStr(api_key),
         "base_url": base_url,
     }
+    run_id = os.environ.get("STORM_RUN_ID")
+    if run_id:
+        # The SDK serializes extra_headers with the LLM configuration into each
+        # remote conversation; model_copy for the condenser preserves them too.
+        kwargs["extra_headers"] = request_headers(run_id, os.environ.get("STORM_TASK_ID"))
+    return {**kwargs, **overrides}
 
 
 def filter_kwargs(kwargs, key_map):
@@ -1127,21 +1230,8 @@ def build_task_module(task, **kwargs):
             "dataset_path": "dataset_path",
         })
         return Commit0Task(Commit0Config(**init))
-    elif task == "paperbench":
-        init = filter_kwargs(kwargs, {
-            "paper_id": "paper_id",
-            "docker_image": "docker_image",
-            "paperbench_dir": "paperbench_dir",
-            "test_max_depth": "test_max_depth",
-            "test_reproduce_timeout": "test_reproduce_timeout",
-            "judge_type": "judge_type",
-            "judge_model": "judge_model",
-            "code_dev": "code_dev",
-            "output_dir": "output_dir",
-        })
-        return PaperbenchTask(PaperbenchConfig(**init))
     else:
-        raise ValueError(f"Unknown task: {task}. Available: commit0, paperbench")
+        raise ValueError(f"Unknown task: {task}. Available: commit0")
 
 
 def build_output_dir(task, model_name, workflow_config, multi_agent=True, **kwargs):
@@ -1167,20 +1257,8 @@ def build_output_dir(task, model_name, workflow_config, multi_agent=True, **kwar
     if task == "commit0":
         repo = kwargs.get("repo", "minitorch")
         return str(Path("outputs") / "commit0" / model_short / repo / mode / params)
-    elif task == "paperbench":
-        paper_id = kwargs.get("paper_id", "rice")
-        code_dev_str = "true" if kwargs.get("code_dev", True) else "false"
-        params += f"_codedev={code_dev_str}"
-        return str(Path("outputs") / "paperbench" / model_short / paper_id / mode / params)
     else:
         return str(Path("outputs") / task / model_short / mode / params)
-
-
-def detect_platform():
-    machine = plat.machine().lower()
-    if "arm" in machine or "aarch64" in machine:
-        return "linux/arm64"
-    return "linux/amd64"
 
 
 def get_manager_summary(analysis_result, delegation_plan, identifier, phase="all"):

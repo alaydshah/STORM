@@ -9,7 +9,7 @@ class WorkflowConfig:
     subagent_model: Optional[str] = None
     manager_max_iterations: int = 50
     max_subagents: int = 4
-    subagent_max_iterations: int = 50
+    subagent_max_iterations: int = 80
     max_rounds_chat: int = 2
     output_dir: str = "outputs"
 
@@ -193,6 +193,8 @@ class SubAgentResult:
     commit_hash: Optional[str] = None
     commit_message: Optional[str] = None
     files_modified: list = field(default_factory=list)
+    successful_file_edit_count: int = 0
+    successful_file_edit_paths: list = field(default_factory=list)
     start_time: Optional[str] = None
     end_time: Optional[str] = None
     duration_seconds: float = 0.0
@@ -206,6 +208,11 @@ class SubAgentResult:
     merged: bool = False
     merge_method: str = ""
     conflict_files: list = field(default_factory=list)
+    final_message: str = ""
+    exit_reason: str = ""
+    ended_at_step_limit: bool = False
+    condensation_steps: int = 0
+    remote_stop_status: str = "not_requested"
 
     def to_dict(self):
         return {
@@ -226,6 +233,8 @@ class SubAgentResult:
             "commit_hash": self.commit_hash,
             "commit_message": self.commit_message,
             "files_modified": self.files_modified,
+            "successful_file_edit_count": self.successful_file_edit_count,
+            "successful_file_edit_paths": self.successful_file_edit_paths,
             "start_time": self.start_time,
             "end_time": self.end_time,
             "duration_seconds": self.duration_seconds,
@@ -239,4 +248,9 @@ class SubAgentResult:
             "merged": self.merged,
             "merge_method": self.merge_method,
             "conflict_files": self.conflict_files,
+            "final_message": self.final_message,
+            "exit_reason": self.exit_reason,
+            "ended_at_step_limit": self.ended_at_step_limit,
+            "condensation_steps": self.condensation_steps,
+            "remote_stop_status": self.remote_stop_status,
         }
