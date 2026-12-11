@@ -169,7 +169,7 @@ class Commit0Task(TaskModule):
         # Create a working branch (matches official OpenHands benchmark)
         branch_cmd = (
             f"cd {work_dir} && "
-            'test "$(git rev-parse HEAD)" = a0a7e2b73f9e146b8a8f2912948b17a918e5fe83 && '
+            f'test "$(git rev-parse HEAD)" = {self.task_data["base_commit"]} && '
             "git checkout -b openhands"
         )
         result = workspace.execute_command(branch_cmd, timeout=600)
@@ -207,10 +207,13 @@ class Commit0Task(TaskModule):
             prefix + "python -m pip install commit0 pytest-json-report pytest-cov",
             "Test tooling installation",
         )
-        self._checked_setup_command(
-            workspace, prefix + "python -m pip install -e .",
-            "Editable task installation",
-        )
+        result = workspace.execute_command(prefix + "python -m pip install -e . 2>&1 | tail -5; exit ${PIPESTATUS[0]}",
+                                           timeout=300)
+        if result.exit_code != 0:
+            print("[Commit0] Warning: editable task installation failed; tests import "
+                  f"from the checkout via PYTHONPATH:\n{result.stdout}\n{result.stderr}")
+        else:
+            print("[Commit0] Editable task installation: ok")
         # Repository names need not match import names, and task stubs may not
         # import yet. Verify the test runner independently of task correctness.
         self._checked_setup_command(
