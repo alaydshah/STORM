@@ -13,6 +13,10 @@ from .base import TaskModule
 from optimization_subset import load_optimization_subset, subset_test_targets
 
 
+PYTEST_CASE_TIMEOUT = 30
+PYTEST_SUITE_TIMEOUT = 6000
+
+
 TASK_PYTHON_PROBE = """
 import json, sys, sysconfig, tempfile
 assert sys.prefix != sys.base_prefix, "Task Python must use a writable virtualenv; rebuild the STORM agent image"
@@ -204,7 +208,7 @@ class Commit0Task(TaskModule):
         # editable checkout. Keep the base image's benchmark dependencies.
         self._checked_setup_command(
             workspace,
-            prefix + "python -m pip install commit0 pytest-json-report pytest-cov",
+            prefix + "python -m pip install commit0 pytest-json-report pytest-cov pytest-timeout pytest-xdist",
             "Test tooling installation",
         )
         result = workspace.execute_command(prefix + "python -m pip install -e . 2>&1 | tail -5; exit ${PIPESTATUS[0]}",
@@ -219,7 +223,7 @@ class Commit0Task(TaskModule):
         self._checked_setup_command(
             workspace,
             prefix + "python -c " + shlex.quote(
-                "import pytest, pytest_jsonreport, pytest_cov; "
+                "import pytest, pytest_jsonreport, pytest_cov, pytest_timeout, xdist; "
                 "print('pytest and report plugins available')"
             ),
             "Test tooling import", timeout=30,
@@ -254,16 +258,22 @@ class Commit0Task(TaskModule):
         if test_cmd.strip().startswith("pytest"):
             test_cmd = "python -m " + test_cmd.strip()
 
+        # A timed-out test can catch the exception raised by signal mode.
+        # Thread mode terminates its worker. The controller records that case
+        # as failed and starts another serial worker for the remaining cases.
+        max_worker_restarts = PYTEST_SUITE_TIMEOUT // PYTEST_CASE_TIMEOUT
         full_cmd = (
             f"cd {work_dir} && "
             f"export PYTHONPATH={work_dir}/src:{work_dir}:$PYTHONPATH && "
             f"{test_cmd} "
             f"--json-report --json-report-file=report.json "
-            f"--continue-on-collection-errors "
+            f"--continue-on-collection-errors -n 1 "
+            f"--timeout={PYTEST_CASE_TIMEOUT} --timeout-method=thread "
+            f"--max-worker-restart={max_worker_restarts} "
             f"{test_dir} > test_output.txt 2>&1"
         )
         print(f"[Commit0] Running: {test_cmd} {test_dir}")
-        workspace.execute_command(full_cmd, timeout=6000)
+        workspace.execute_command(full_cmd, timeout=PYTEST_SUITE_TIMEOUT)
 
         # Read results
         output_result = workspace.execute_command(
