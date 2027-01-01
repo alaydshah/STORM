@@ -155,3 +155,7 @@ bash scripts/rejudge.sh <output_dir> [paper1 paper2 ...]
       url={https://arxiv.org/abs/2605.20563},
 }
 ```
+
+## Qwen3.8 benchmark reproduction
+
+See the [PaperBench and Commit0-Lite reproduction harness](scripts/qwen38_reproduction/README.md) for the fixed-plan rollout commands, scoring, and pinned ROCm and custom vLLM versions.

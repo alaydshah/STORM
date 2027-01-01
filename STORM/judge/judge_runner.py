@@ -3,11 +3,15 @@ python -m judge.judge_runner
 """
 import asyncio
 import copy
+from functools import cached_property
 import json
 import os
 from pathlib import Path
+import re
 import fire
+import httpx
 from litellm import cost_per_token
+from openai import AsyncOpenAI
 from paperbench.judge.create_judge import create_judge, handle_judge_kwargs
 from paperbench.judge.simple import ParsedJudgeResponseFloat, ParsedJudgeResponseInt
 from paperbench.judge.token_usage import get_total_token_usage
@@ -16,6 +20,7 @@ from paperbench.rubric.tasks import TaskNode
 from preparedness_turn_completer.oai_completions_turn_completer import (
     OpenAICompletionsTurnCompleter,
 )
+from preparedness_turn_completer.utils import CONTEXT_WINDOW_LENGTHS
 
 
 DEFAULT_DATA_DIR = str(Path(__file__).resolve().parents[1] / "data" / "paperbench")
@@ -75,6 +80,62 @@ def _patch_structured_output_requests():
     OpenAICompletionsTurnCompleter._storm_json_hint_patch = True
 
 
+def _configure_amd_gateway_judge(base_url):
+    if base_url.rstrip("/") != "https://llm-api.amd.com/Unified/v1":
+        raise ValueError("The AMD subscription may only be used with the AMD Unified gateway")
+    key = os.environ["STORM_JUDGE_AMD_SUBSCRIPTION_KEY"]
+    account = os.environ["STORM_JUDGE_AMD_USER"]
+
+    @cached_property
+    def gateway_client(self):
+        return AsyncOpenAI(
+            base_url=base_url, api_key="EMPTY",
+            default_headers={"Ocp-Apim-Subscription-Key": key, "user": account},
+            http_client=httpx.AsyncClient(
+                transport=_AMDJudgeTransport(), follow_redirects=False,
+                timeout=httpx.Timeout(600.0, connect=10.0),
+            ),
+        )
+
+    gateway_client.__set_name__(OpenAICompletionsTurnCompleter, "_client")
+    OpenAICompletionsTurnCompleter._client = gateway_client
+
+
+class _AMDJudgeTransport(httpx.AsyncHTTPTransport):
+    """Normalize Markdown-wrapped JSON before OpenAI's schema validation."""
+
+    async def handle_async_request(self, request):
+        response = await super().handle_async_request(request)
+        if not response.is_success or not request.url.path.endswith("/chat/completions"):
+            return response
+        request_body = json.loads(request.content)
+        if (request_body.get("response_format") or {}).get("type") != "json_schema":
+            return response
+        await response.aread()
+        body = response.json()
+        changed = False
+        for choice in body.get("choices", []):
+            message = choice.get("message", {})
+            content = message.get("content")
+            if not isinstance(content, str):
+                continue
+            match = re.fullmatch(r"\s*```(?:json)?\s*(.*?)\s*```\s*", content, re.S | re.I)
+            if match:
+                try:
+                    json.loads(match[1])
+                except json.JSONDecodeError:
+                    continue
+                message["content"] = match[1]
+                changed = True
+        if not changed:
+            return response
+        headers = dict(response.headers)
+        headers.pop("content-encoding", None)
+        headers.pop("content-length", None)
+        return httpx.Response(response.status_code, headers=headers, json=body,
+                              request=request, extensions=response.extensions)
+
+
 def run(
     submission_path,
     paper_id,
@@ -96,6 +157,13 @@ def run(
     if judge_key:
         os.environ["OPENAI_API_KEY"] = judge_key
     os.environ["OPENAI_BASE_URL"] = judge_base
+    if judge_base.rstrip("/") == "https://openrouter.ai/api/v1":
+        judge_model = judge_model.removeprefix("openrouter/")
+    use_amd_gateway = bool(os.environ.get("STORM_JUDGE_AMD_SUBSCRIPTION_KEY"))
+    if use_amd_gateway:
+        _configure_amd_gateway_judge(judge_base)
+    if judge_model == "claude-sonnet-4-6":
+        CONTEXT_WINDOW_LENGTHS.setdefault(judge_model, 1_000_000)
 
     _patch_structured_output_requests()
 
@@ -146,6 +214,8 @@ def run(
             log_path=out_dir,
             max_depth=max_depth,
         )
+        if use_amd_gateway and judge_type == "simple":
+            judge.leaf_semaphore = asyncio.Semaphore(8)
         return await judge.judge()
 
     graded_tree = asyncio.run(_run())
