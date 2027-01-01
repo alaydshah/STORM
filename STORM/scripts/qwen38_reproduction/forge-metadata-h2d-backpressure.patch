@@ -1,0 +1,33 @@
+--- a/vllm/agentic_kv/attention/plans.py
++++ b/vllm/agentic_kv/attention/plans.py
+@@ -23,6 +23,9 @@
+     TiledPrefillPlan,
+ )
+ from vllm.agentic_kv.memory import ForgeCapacity
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
+ 
+ _HEADS = 4
+ _TILE = 72
+@@ -211,7 +214,19 @@
+                 pending.append(index)
+         self._pending = pending
+         if not self._available:
+-            raise RuntimeError("Forge metadata copies exceed configured capacity")
++            # A single speculative batch can enqueue several metadata copies
++            # before the model stream reaches any of their completion events.
++            # Reuse only after the oldest copy stops reading its host slot.
++            index = self._pending[0]
++            logger.warning_once(
++                "Forge metadata staging full (%d slots, %d layers); "
++                "waiting for the oldest H2D copy",
++                self.copy_slots,
++                len(self.layers),
++            )
++            self._events[index].synchronize()
++            self._pending.pop(0)
++            self._available.append(index)
+         return self._available[-1]
+ 
+     def build(
