@@ -155,3 +155,7 @@ bash scripts/rejudge.sh <output_dir> [paper1 paper2 ...]
       url={https://arxiv.org/abs/2605.20563},
 }
 ```
+
+## Gemma 4 benchmark reproduction
+
+See the [Gemma 4 PaperBench and Commit0-Lite harness](scripts/gemma4_reproduction/README.md) for the exact task set, runtime pins, and rollout instructions.

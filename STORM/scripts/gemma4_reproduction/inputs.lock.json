@@ -1,0 +1,116 @@
+{
+  "model": {
+    "id": "google/gemma-4-26B-A4B-it",
+    "revision": "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+  },
+  "vllm": {
+    "image": "vllm/vllm-openai-rocm:v0.30.0",
+    "archive": "own166/source.tgz",
+    "source_sha256": "34dbd8d9632b85662947e02bde1914e7021b9382dfb117114f7fbaea90bc7fd1",
+    "bank_policy_patch_sha256": "2c30da99988efeac648ff1d9caa4fdb35525d283e4d1c83e588b487e30c6f535"
+  },
+  "seeds": [
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "arms": [
+    "stock",
+    "r6",
+    "r8",
+    "r10"
+  ],
+  "commit0_task_manifest_sha256": "685da1283d9fbd3b406c7ba4aa32d11b5e779479d3ff3cb348bfee0ab597cc40",
+  "paperbench": {
+    "bam": {
+      "tag": "bam",
+      "plan_sha256": "f735f98e393b13cf124ff08eb83dacb8815a3435edba9d748f3cb625102cd4f7",
+      "code_dev_nodes": 255,
+      "rubric_sha256": "033abb959c3c85a1b1cc9575c5d7046b92eefff08213d0d8e9891ae9ab591786"
+    },
+    "lbcs": {
+      "tag": "lbcs",
+      "plan_sha256": "a9461881a3fbab3795ecfb98d115899f7a040e2ad3e7d97c8b1a43c65c6cc1c4",
+      "code_dev_nodes": 485,
+      "rubric_sha256": "beeb8b5ededc23e59a0c3dd5f23947915de3bbf690b69c75f29c9eaf230f22b6"
+    },
+    "pinn": {
+      "tag": "pinn",
+      "plan_sha256": "59f920b4fcccc520ae909ef98a29d403314c03204b93587e5192ca051f71ab3d",
+      "code_dev_nodes": 126,
+      "rubric_sha256": "aa5a270d76778bdc7cce1503ff5ed525aeefe3a9c30a44f65b767bfb2ac6262b"
+    },
+    "sample-specific-masks": {
+      "tag": "smm",
+      "plan_sha256": "27d657fc87be48fdae7a1c9882d4fec57f819da4f8fe98e4cba2918a94a3b26c",
+      "code_dev_nodes": 87,
+      "rubric_sha256": "66bb2e20437ed6afaa558b5a1115be9378c90f5b1c5c026e15b4012fdac9658b"
+    },
+    "sequential-neural-score-estimation": {
+      "tag": "snse",
+      "plan_sha256": "46b34e6f4f6fc06ede0f813aaef10adb1e239b0c2a06750af1ffaea444d7b824",
+      "code_dev_nodes": 67,
+      "rubric_sha256": "1b26efde7b28fc5f7290720b4f05d0ed6a232bdf79ce545c4999f3a71f2233fb"
+    }
+  },
+  "commit0-lite": {
+    "cachetools": {
+      "tag": "cachetools",
+      "starter_commit": "a0a7e2b73f9e146b8a8f2912948b17a918e5fe83",
+      "plan_sha256": "086b3d3fdc31d4e5f14a134d2422406ccbd0582619dd1af225fa8b42fa875a90",
+      "scope_sha256": "5e3ac978a9e7092ed930ddd16e486c8e1a63ed20dfce4a3e430296ac3586909d",
+      "workers": 8,
+      "reference_tests": 215
+    },
+    "deprecated": {
+      "tag": "deprecated",
+      "starter_commit": "b7e2114c046abb489e4e23ab9f829778b076650d",
+      "plan_sha256": "91dd2787566495460bddcddb7c3a375ac25929ffa194418e9907ffff40216501",
+      "scope_sha256": "432286b7c0367600d5a06424053d416d44a35363b2e15414654573cd5ef6ef31",
+      "workers": 6,
+      "reference_tests": 171
+    },
+    "portalocker": {
+      "tag": "portalocker",
+      "starter_commit": "300136afca11ea23c79ecfd110ed0d2819322f11",
+      "plan_sha256": "65580ca2297464614bb74b2a57babaf163ad91422c019e15680fdf510796ea80",
+      "scope_sha256": "d9d89c15821f6274baf2ef2c8493c00c15ce606e015dfa9a819e086279178f22",
+      "workers": 8,
+      "reference_tests": 40
+    },
+    "tinydb": {
+      "tag": "tinydb",
+      "starter_commit": "ed761a72c8c1e1cb24ca4dbcc089f35c5264d357",
+      "plan_sha256": "5d372a25685660faa059f624add5f8dc1da7bfdd3443249f6dd115d81494997a",
+      "scope_sha256": "6a6a5905ea9eb6ccf7b44e316232853d32bf442e418ad410054df28b65cdb36a",
+      "workers": 8,
+      "reference_tests": 201
+    },
+    "wcwidth": {
+      "tag": "wcwidth",
+      "starter_commit": "0d0054189bdb0fc7b9de0456fc3cee2b67a6ceba",
+      "plan_sha256": "b697c27920a45bb9434903488601efa311ff101fa4ae9ad327c5a4c96da5a868",
+      "scope_sha256": "8bec80ccd8dbb8ae053dcc206dd23ab15b9bd82091250ccd85ff3fd941b644e8",
+      "workers": 6,
+      "reference_tests": 39
+    }
+  },
+  "harness_files": {
+    "paperbench": {
+      "stage179.py": "4c429b9b4b3623023d3f94aa969870a79875567705c4df503133c27af97c6eaa",
+      "source/core/commit_gate.py": "19756f000ffbb70a183be8bc92f961959f6f285f0405173904cd9fc7ff5cbce4",
+      "source/core/manager.py": "c3cdc4993680150f24347f947211fd4bc802432210771b9789919fa2a52d9986",
+      "source/core/review.py": "952c82b4826fc91c17942678afaa6dbe8574beb598ab9894a88755ad8765fa4a",
+      "source/core/execution.py": "bef1831511c087d1de3ae150df0633c1f21c841f5483e00da805b5428042d807",
+      "paper184.py": "51c118ac73cc1aaef6b69e78ebc1a2da77db311014f152371f4a38a24544f89e",
+      "source/run_infer.py": "5c372e64f5a148033f946e3c5db911cbc98cb06db83ae774062f70046d4c58b6"
+    },
+    "commit0-lite": {
+      "stage179.py": "757535cdfd144ccfa2fc2ae8cb3308d434d36be34a6dd747695288d6c33aea1a",
+      "source/core/commit_gate.py": "a55b740b40cacc739be17105be2a35eac30cc6debbc28e7a63ddd576359a8b8f",
+      "source/core/review.py": "597b6e6953e37772615ebe81331dd99e58390e061a9482a33b5982a1b04254af"
+    }
+  }
+}
